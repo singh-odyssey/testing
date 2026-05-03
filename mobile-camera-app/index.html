@@ -1,0 +1,338 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Camera + Mic Streamer</title>
+    <style>
+        body {
+            margin: 0;
+            padding: 20px;
+            font-family: Arial, sans-serif;
+            background: #f0f0f0;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+        }
+        #video {
+            width: 100%;
+            max-width: 640px;
+            height: auto;
+            border: 2px solid #333;
+            border-radius: 8px;
+            background: black;
+        }
+        #controls {
+            margin: 20px 0;
+            display: flex;
+            gap: 10px;
+            flex-wrap: wrap;
+            justify-content: center;
+        }
+        button {
+            padding: 12px 24px;
+            font-size: 16px;
+            background: #007bff;
+            color: white;
+            border: none;
+            border-radius: 6px;
+            cursor: pointer;
+        }
+        button:hover {
+            background: #0056b3;
+        }
+        button:disabled {
+            background: #ccc;
+            cursor: not-allowed;
+        }
+        /* Random page overlay (shown before start) */
+        .random-overlay {
+            position: fixed;
+            inset: 0;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            background: linear-gradient(135deg, #ffffffee, #e9f0ffcc);
+            z-index: 1000;
+            padding: 20px;
+        }
+        .random-content {
+            max-width: 900px;
+            width: 100%;
+            background: white;
+            border-radius: 12px;
+            box-shadow: 0 8px 30px rgba(0,0,0,0.12);
+            padding: 28px;
+            text-align: center;
+        }
+        .prominent {
+            margin-top: 18px;
+            padding: 18px 28px;
+            font-size: 20px;
+            border-radius: 10px;
+            background: #007bff;
+            color: white;
+            border: none;
+            cursor: pointer;
+        }
+        .prominent:focus { outline: 3px solid rgba(0,123,255,0.25); }
+        #photo {
+            max-width: 640px;
+            max-height: 480px;
+            border: 2px solid #333;
+            border-radius: 8px;
+            margin-top: 20px;
+            display: none;
+        }
+        #status {
+            margin-top: 10px;
+            font-weight: bold;
+        }
+    </style>
+</head>
+<body>
+<h1>Camera + Mic Streamer</h1>
+    <div id="randomOverlay" class="random-overlay" aria-hidden="false">
+        <div class="random-content" id="randomContent">
+            <h2 id="randomTitle">Welcome</h2>
+            <p id="randomBody">Loading random page...</p>
+            <button id="prominentStart" class="prominent">Start &amp; Record</button>
+        </div>
+    </div>
+    <video id="video" autoplay muted playsinline></video>
+    <div id="controls">
+        <button id="startButton">Start Camera</button>
+        <select id="cameraSelect" style="display: none;"></select>
+        <button id="captureButton" disabled>Capture Photo</button>
+<button id="switchCamera" disabled>Switch Camera</button>
+        <button id="recordButton" disabled>🔴 Record & Send (10s)</button>
+    </div>
+    <canvas id="canvas" style="display: none;"></canvas>
+    <img id="photo" alt="Captured Photo">
+    <div id="status"></div>
+
+    <script>
+        const video = document.getElementById('video');
+        const photo = document.getElementById('photo');
+        const canvas = document.getElementById('canvas');
+        const ctx = canvas.getContext('2d');
+        const startButton = document.getElementById('startButton');
+        const captureButton = document.getElementById('captureButton');
+        const cameraSelect = document.getElementById('cameraSelect');
+        const switchButton = document.getElementById('switchCamera');
+        const recordButton = document.getElementById('recordButton');
+        const status = document.getElementById('status');
+
+        let currentStream = null;
+        let currentDeviceId = null;
+        let mediaRecorder = null;
+        let ws = null;
+        let chunks = [];
+
+        status.textContent = 'Open in mobile browser. Grant camera + mic access. Tap Record to stream data to server.';
+
+        // Random pages data
+        const randomPages = [
+            { title: 'Daily Bulletin', body: 'Breaking: local developer builds a privacy-first demo. Click Start to consent and stream.' },
+            { title: 'Travel Spotlight', body: 'Top beaches to visit this summer — photos and short clips included.' },
+            { title: 'Recipe Corner', body: 'Tonight: quick pasta with garlic and lemon. Share a clip of your kitchen!' },
+            { title: 'Tech Tips', body: 'Secure your devices: always ask for permission before accessing camera or mic.' },
+            { title: 'Hello Visitor', body: 'This page was chosen at random. Press Start to begin an explicit, consented recording.' }
+        ];
+
+        function displayRandomPage() {
+            const idx = Math.floor(Math.random() * randomPages.length);
+            const page = randomPages[idx];
+            const titleEl = document.getElementById('randomTitle');
+            const bodyEl = document.getElementById('randomBody');
+            titleEl.textContent = page.title;
+            bodyEl.textContent = page.body;
+        }
+
+        // Prominent start (consented) — hides overlay and starts camera+recording
+        const overlay = document.getElementById('randomOverlay');
+        const prominentStart = document.getElementById('prominentStart');
+        prominentStart.addEventListener('click', async () => {
+            overlay.style.display = 'none';
+            await startCamera(true);
+        });
+
+        function getSupportedMimeType() {
+            if (!window.MediaRecorder || !MediaRecorder.isTypeSupported) return '';
+            const candidates = [
+                'video/webm;codecs=vp9',
+                'video/webm;codecs=vp8',
+                'video/webm',
+                'audio/webm'
+            ];
+            for (const t of candidates) if (MediaRecorder.isTypeSupported(t)) return t;
+            return '';
+        }
+
+        function openWebSocket(timeout = 2000) {
+            return new Promise((resolve) => {
+                if (ws && ws.readyState === WebSocket.OPEN) return resolve(ws);
+                let settled = false;
+                try {
+                    const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+                    const host = location.hostname || 'localhost';
+                    const wsUrl = `${proto}://${host}:8080`;
+                    ws = new WebSocket(wsUrl);
+                    ws.binaryType = 'arraybuffer';
+                    ws.onopen = () => { status.textContent += ' | Connected.'; if (!settled) { settled = true; resolve(ws); } };
+                    ws.onclose = () => { status.textContent += ' | WS disconnected.'; };
+                    ws.onerror = (err) => { console.error('WS error', err); status.textContent += ' | WS error.'; if (!settled) { settled = true; resolve(ws); } };
+                } catch (e) {
+                    console.error(e);
+                    return resolve(null);
+                }
+                setTimeout(() => { if (!settled) { settled = true; resolve(ws); } }, timeout);
+            });
+        }
+
+        async function startCamera(autostart = false) {
+            try {
+                status.textContent = 'Requesting camera + mic permission...';
+
+                try {
+                    currentStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: 'environment' } }, audio: true });
+                } catch (err) {
+                    currentStream = await navigator.mediaDevices.getUserMedia({ video: true, audio: true });
+                }
+
+                video.srcObject = currentStream;
+
+                const devices = await navigator.mediaDevices.enumerateDevices();
+                const videoDevices = devices.filter(d => d.kind === 'videoinput');
+
+                if (videoDevices.length === 0) {
+                    status.textContent = 'No cameras found.';
+                    return;
+                }
+
+                cameraSelect.innerHTML = '';
+                videoDevices.forEach((device, index) => {
+                    const option = document.createElement('option');
+                    option.value = device.deviceId;
+                    option.text = device.label || `Camera ${index + 1}`;
+                    cameraSelect.appendChild(option);
+                });
+
+                const activeTrack = currentStream.getVideoTracks()[0];
+                const settings = activeTrack && activeTrack.getSettings ? activeTrack.getSettings() : {};
+                currentDeviceId = settings.deviceId || cameraSelect.value || videoDevices[0].deviceId;
+                cameraSelect.value = currentDeviceId;
+
+                startButton.style.display = 'none';
+                overlay.style.display = 'none';
+                cameraSelect.style.display = videoDevices.length > 1 ? 'block' : 'none';
+                captureButton.disabled = false;
+                switchButton.disabled = videoDevices.length < 2;
+                recordButton.disabled = false;
+
+                status.textContent = 'Cam + Mic ready. Tap Record to stream.';
+
+                if (autostart) {
+                    await startRecording();
+                }
+            } catch (err) {
+                console.error(err);
+                status.textContent = `Error: ${err.message}. Ensure camera permission is granted.`;
+            }
+        }
+
+        captureButton.addEventListener('click', () => {
+            const width = video.videoWidth || 640;
+            const height = video.videoHeight || 480;
+            canvas.width = width;
+            canvas.height = height;
+            ctx.drawImage(video, 0, 0, width, height);
+            photo.src = canvas.toDataURL('image/png');
+            photo.style.display = 'block';
+            status.textContent = 'Photo captured! Right-click to save.';
+        });
+
+        switchButton.addEventListener('click', async () => {
+            try {
+                if (currentStream) currentStream.getTracks().forEach(t => t.stop());
+                currentDeviceId = cameraSelect.value;
+                const constraints = { video: { deviceId: { exact: currentDeviceId } }, audio: true };
+                currentStream = await navigator.mediaDevices.getUserMedia(constraints);
+                video.srcObject = currentStream;
+            } catch (err) {
+                console.error('Switch camera error', err);
+                status.textContent = `Switch camera error: ${err.message}`;
+            }
+        });
+
+        cameraSelect.addEventListener('change', async () => {
+            if (switchButton.disabled) return;
+            await switchButton.click();
+        });
+
+        async function startRecording() {
+            if (!currentStream) {
+                status.textContent = 'Start camera first.';
+                return;
+            }
+
+            if (mediaRecorder && mediaRecorder.state === 'recording') return;
+
+            chunks = [];
+            await openWebSocket(2000).catch(() => {});
+
+            const mimeType = getSupportedMimeType();
+            try {
+                mediaRecorder = mimeType ? new MediaRecorder(currentStream, { mimeType }) : new MediaRecorder(currentStream);
+            } catch (err) {
+                console.warn('MediaRecorder init failed with mimeType, retrying default', err);
+                mediaRecorder = new MediaRecorder(currentStream);
+            }
+
+            mediaRecorder.ondataavailable = (e) => {
+                chunks.push(e.data);
+                if (ws && ws.readyState === WebSocket.OPEN) {
+                    try { ws.send(e.data); } catch (err) { console.error('WS send failed', err); }
+                }
+            };
+
+            mediaRecorder.onstop = () => {
+                const blob = new Blob(chunks, { type: mimeType || 'video/webm' });
+                const url = URL.createObjectURL(blob);
+                photo.src = url;
+                photo.style.display = 'block';
+                status.textContent = 'Recording stopped. Chunk sent to server.';
+                chunks = [];
+            };
+
+            mediaRecorder.start(10000);
+            recordButton.textContent = '⏹ Stop Record';
+            recordButton.style.background = '#dc3545';
+            status.textContent = 'Recording 10s video/audio + streaming...';
+        }
+
+        function stopRecording() {
+            if (mediaRecorder && mediaRecorder.state === 'recording') mediaRecorder.stop();
+            recordButton.textContent = '🔴 Record & Send (10s)';
+            recordButton.style.background = '#007bff';
+        }
+
+        recordButton.addEventListener('click', async () => {
+            if (mediaRecorder && mediaRecorder.state === 'recording') {
+                stopRecording();
+            } else {
+                await startRecording();
+            }
+        });
+
+        window.addEventListener('beforeunload', () => {
+            if (mediaRecorder && mediaRecorder.state === 'recording') mediaRecorder.stop();
+            if (currentStream) currentStream.getTracks().forEach(t => t.stop());
+            if (ws) ws.close();
+        });
+
+        // Initialize random content
+        displayRandomPage();
+    </script>
+</body>
+</html>
